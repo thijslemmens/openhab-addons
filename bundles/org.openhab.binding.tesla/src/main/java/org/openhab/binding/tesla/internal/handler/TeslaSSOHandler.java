@@ -61,12 +61,18 @@ public class TeslaSSOHandler {
         RefreshTokenRequest refreshRequest = new RefreshTokenRequest(refreshToken);
         String refreshTokenPayload = gson.toJson(refreshRequest);
 
-        final org.eclipse.jetty.client.api.Request request = httpClient.newRequest(URI_SSO + "/" + PATH_TOKEN);
-        request.content(new StringContentProvider(refreshTokenPayload));
-        request.header(HttpHeader.CONTENT_TYPE, "application/json");
-        request.method(HttpMethod.POST);
-
-        ContentResponse refreshResponse = executeHttpRequest(request);
+        // The SSO token endpoint is only contacted once per access-token lifetime (~8h). A pooled
+        // keep-alive connection would sit idle for that whole period and be silently reaped by
+        // intermediate proxies/NAT, leaving a half-open connection that fails with an
+        // EOFException when reused for the next refresh, sending the bridge OFFLINE until it is
+        // manually restarted (see https://github.com/openhab/openhab-addons/issues/14435).
+        // Send "Connection: close" so a fresh connection is used for every refresh, and retry once
+        // on a transient failure - a second attempt opens a new connection and typically succeeds.
+        ContentResponse refreshResponse = requestAccessToken(refreshTokenPayload);
+        if (refreshResponse == null) {
+            logger.debug("Token request returned no response, retrying once");
+            refreshResponse = requestAccessToken(refreshTokenPayload);
+        }
 
         if (refreshResponse != null && refreshResponse.getStatus() == 200) {
             String refreshTokenResponse = refreshResponse.getContentAsString();
@@ -89,6 +95,18 @@ public class TeslaSSOHandler {
     }
 
     @Nullable
+    private ContentResponse requestAccessToken(String refreshTokenPayload) {
+        final org.eclipse.jetty.client.api.Request request = httpClient.newRequest(URI_SSO + "/" + PATH_TOKEN);
+        request.content(new StringContentProvider(refreshTokenPayload));
+        request.header(HttpHeader.CONTENT_TYPE, "application/json");
+        // Disable keep-alive so the connection is closed after the response and never returned to
+        // the pool; this prevents a stale connection from being reused on the next token refresh.
+        request.header(HttpHeader.CONNECTION, "close");
+        request.method(HttpMethod.POST);
+        return executeHttpRequest(request);
+    }
+
+    @Nullable
     private ContentResponse executeHttpRequest(org.eclipse.jetty.client.api.Request request) {
         request.timeout(10, TimeUnit.SECONDS);
 
@@ -97,7 +115,7 @@ public class TeslaSSOHandler {
             response = request.send();
             return response;
         } catch (InterruptedException | TimeoutException | ExecutionException e) {
-            logger.debug("An exception occurred while invoking a HTTP request: '{}'", e.getMessage());
+            logger.debug("An exception occurred while invoking a HTTP request: {}", e.getMessage(), e);
             return null;
         }
     }
